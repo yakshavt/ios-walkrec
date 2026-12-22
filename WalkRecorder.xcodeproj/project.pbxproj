@@ -171,7 +171,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Meeneko Scan";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
-				INFOPLIST_KEY_NSCameraUsageDescription = "The camera and LiDAR record the walk so others can follow it in AR.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Meeneko Scan requires camera access to scan your surroundings and create AR navigation experiences.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Your position starts the satellite map near you when you place a venue on the map.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -206,7 +206,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Meeneko Scan";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
-				INFOPLIST_KEY_NSCameraUsageDescription = "The camera and LiDAR record the walk so others can follow it in AR.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Meeneko Scan requires camera access to scan your surroundings and create AR navigation experiences.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Your position starts the satellite map near you when you place a venue on the map.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

@@ -27,14 +27,17 @@ enum Api {
         return v
     }()
 
-    private static func request(_ path: String, timeout: TimeInterval) -> URLRequest {
+    /// 21 Dec: `key` is sent as Idempotency-Key: the same operation sent again after a lost answer (timeout, dropped
+    /// connection) carries the same key, so a server that honours it does not create the part / venue / link twice.
+    private static func request(_ path: String, timeout: TimeInterval, key: String? = nil) -> URLRequest {
         var r = URLRequest(url: base.appendingPathComponent(path), timeoutInterval: timeout)
         r.setValue(scanKey, forHTTPHeaderField: "x-scan-key")
+        if let key { r.setValue(key, forHTTPHeaderField: "idempotency-key") }
         return r
     }
 
-    static func post(_ path: String, _ body: Any, timeout: TimeInterval = 120) async throws -> [String: Any] {
-        var r = request(path, timeout: timeout)
+    static func post(_ path: String, _ body: Any, timeout: TimeInterval = 120, key: String? = nil) async throws -> [String: Any] {
+        var r = request(path, timeout: timeout, key: key)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "content-type")
         r.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -49,12 +52,25 @@ enum Api {
     /// Network errors and server 5xx are tried again (2, 4, 8, 16, 30 s apart); a 4xx answer is final.
     /// 15 Dec: except 429 (this device has too many parts waiting): wait the server's Retry-After and send again,
     /// up to 20 times (~ an hour at most), without using up the network-error tries.
-    static func postRetry(_ path: String, _ body: Any, timeout: TimeInterval = 180, tries: Int = 6,
+    static func postRetry(_ path: String, _ body: Any, timeout: TimeInterval = 180, tries: Int = 6, key: String? = nil,
                           onRetry: (@Sendable (Int, String) -> Void)? = nil) async throws -> [String: Any] {
+        try await retrying(tries: tries, onRetry: onRetry) { try await post(path, body, timeout: timeout, key: key) }
+    }
+
+    /// 21 Dec: postRetry with a JSON body read from a file (a walk part saved on the iPad before it is sent).
+    static func postFileRetry(_ path: String, file: URL, timeout: TimeInterval = 180, tries: Int = 6, key: String? = nil,
+                              onRetry: (@Sendable (Int, String) -> Void)? = nil) async throws -> [String: Any] {
+        try await retrying(tries: tries, onRetry: onRetry) {
+            try await upload(path, file: file, timeout: timeout, contentType: "application/json", key: key)
+        }
+    }
+
+    private static func retrying(tries: Int, onRetry: (@Sendable (Int, String) -> Void)?,
+                                 _ attempt: () async throws -> [String: Any]) async throws -> [String: Any] {
         var wait: UInt64 = 2
         var i = 0, limited = 0
         while true {
-            do { return try await post(path, body, timeout: timeout) } catch {
+            do { return try await attempt() } catch {
                 let msg = error.localizedDescription
                 let f = error as? Failure
                 if Task.isCancelled { throw error }
@@ -76,10 +92,11 @@ enum Api {
     }
 
     /// 7 Dec: a file sent as the request body, read from disk (the LiDAR mesh can be tens of MB; not held in memory).
-    static func upload(_ path: String, file: URL, timeout: TimeInterval = 600) async throws -> [String: Any] {
-        var r = request(path, timeout: timeout)
+    static func upload(_ path: String, file: URL, timeout: TimeInterval = 600, contentType: String = "application/octet-stream",
+                       key: String? = nil) async throws -> [String: Any] {
+        var r = request(path, timeout: timeout, key: key)
         r.httpMethod = "POST"
-        r.setValue("application/octet-stream", forHTTPHeaderField: "content-type")
+        r.setValue(contentType, forHTTPHeaderField: "content-type")
         let (data, resp) = try await URLSession.shared.upload(for: r, fromFile: file)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else { throw failure(code, data, resp) }

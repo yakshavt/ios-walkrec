@@ -82,35 +82,39 @@ final class VenueStore: ObservableObject {
 
     func typeName(_ id: String) -> String { types.first { $0.id == id }?.name ?? id.capitalized }
 
-    func load() async {
-        if types.isEmpty, let r = try? await Api.get("venue-types"), let t = r["types"] as? [[String: Any]] {
-            types = t.compactMap { x in
-                guard let id = x["id"] as? String else { return nil }
-                return (id, x["name"] as? String ?? id, Venue.types(x["hotspots"]))
+    func load() async { try? await fetch() }
+
+    /// 21 Dec: venue types and the venue list, with the error (for the No Internet / server alert and Retry).
+    func fetch() async throws {
+        if types.isEmpty {
+            let r = try await Api.get("venue-types")
+            if let t = r["types"] as? [[String: Any]] {
+                types = t.compactMap { x in
+                    guard let id = x["id"] as? String else { return nil }
+                    return (id, x["name"] as? String ?? id, Venue.types(x["hotspots"]))
+                }
             }
         }
-        if let r = try? await Api.get("venues"), let l = r["venues"] as? [[String: Any]] { list = l.map(Venue.init) }
+        let r = try await Api.get("venues")
+        if let l = r["venues"] as? [[String: Any]] { list = l.map(Venue.init) }
         let saved = UserDefaults.standard.string(forKey: "venue") ?? ""
         if current == nil, !saved.isEmpty { await open(saved) }
     }
 
-    func open(_ id: String) async {
-        guard let r = try? await Api.get("venues/\(id)") else { return }
-        current = Venue(r)
+    func open(_ id: String) async { try? await fetchVenue(id) }
+
+    func fetchVenue(_ id: String) async throws {
+        current = Venue(try await Api.get("venues/\(id)"))
     }
 
-    /// Create (no id yet) or update the venue's details. Returns false and sets `error` when the server says no.
-    func save(_ v: Venue) async -> Bool {
-        do {
-            let r = try await Api.post(v.id.isEmpty ? "venues" : "venues/\(v.id)", v.json, timeout: 30)
-            current = Venue(r)
-            Log.shared.add(["ev": v.id.isEmpty ? "venue_create" : "venue_edit", "venue": current?.id ?? "", "type": v.type])
-            await load()
-            return true
-        } catch {
-            self.error = error.localizedDescription
-            return false
-        }
+    /// Create (no id yet) or update the venue's details. Throws (the form shows the network / server alert and keeps
+    /// what was typed). `key`: one per form, so a create whose answer was lost is not made twice (server permitting).
+    func save(_ v: Venue, key: String) async throws {
+        error = ""
+        let r = try await Api.post(v.id.isEmpty ? "venues" : "venues/\(v.id)", v.json, timeout: 30, key: v.id.isEmpty ? key : nil)
+        current = Venue(r)
+        Log.shared.add(["ev": v.id.isEmpty ? "venue_create" : "venue_edit", "venue": current?.id ?? "", "type": v.type])
+        await load()
     }
 
     /// Satellite-map alignment: the frame map's origin on Earth and its forward heading.
@@ -160,6 +164,7 @@ struct VenueForm: View {
     var onSaved: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var busy = false
+    @State private var saveKey = "venue-" + UUID().uuidString.lowercased()
 
     var body: some View {
         NavigationStack {
@@ -209,13 +214,27 @@ struct VenueForm: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(busy ? "Saving…" : "Save") {
-                        busy = true
-                        Task { if await store.save(venue) { dismiss(); onSaved?() }; busy = false }
-                    }.disabled(busy || venue.name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button(busy ? "Saving…" : "Save") { save() }
+                        .disabled(busy || venue.name.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             .task { if store.types.isEmpty { await store.load() } }
+        }
+    }
+
+    /// 21 Dec: internet first; a failure keeps the form open with everything typed (Retry saves again, Cancel stays).
+    private func save() {
+        guard !busy else { return }
+        guard NetworkManager.shared.requireConnection(retry: save) else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await store.save(venue, key: saveKey)
+                dismiss(); onSaved?()
+            } catch {
+                NetworkManager.shared.report(error, retry: save)
+            }
         }
     }
 }

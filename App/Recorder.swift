@@ -73,7 +73,68 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
     private var partWalk: [[Float]] = []
     private var walks: [[[Float]]] = []
     private var walk: [SIMD3<Float>] = []
-    private var uploads: [Task<String, Error>] = []
+    /// 21 Dec: every closed part is saved to a file on the iPad first, then sent from that file. Sending pauses while
+    /// offline and carries on when the network is back; after Stop a failure keeps the walk (Retry upload, no new scan).
+    /// A part already sent (id) or built is never sent again.
+    struct PartFile { let url: URL; var ready = false; var writeFailed = false; var id: String? = nil; var built = false; var round = 0 }
+    private var parts: [PartFile] = []
+    private var walkID = ""
+    private var uploader: Task<Void, Error>?
+    private var uploaderGen = 0
+    private var uploading = false
+    private var lastUploadFail = 0.0
+    private var finalWalk: [[Float]] = []
+    private var joinedDone = false, qualityDone = false
+    /// 21 Dec: a stopped walk is also saved as walk.json next to its parts, so it can be finished after the app was
+    /// closed or ended by iOS: "upload" = not built / joined yet, "share" = map ready, not shared yet.
+    struct SavedWalk: Codable, Identifiable {
+        struct Part: Codable { var id: String?; var built: Bool; var round: Int }
+        var walkID: String
+        var stage: String
+        var savedAt: Double
+        var parts: [Part]
+        var walks: [[[Float]]]
+        var finalWalk: [[Float]]
+        var routeWalk: [[Float]]
+        var walkLength: Float
+        var keyCount: Int
+        var marks: [Mark]
+        var joinedDone: Bool
+        var qualityDone: Bool
+        var job: String
+        var quality: String
+        var extendToken: String
+        var viaKind: String
+        var viaFrom: Int
+        var startFloor: Int
+        var mapName: String
+        var venue: String
+        var endNote: String
+        var id: String { walkID }
+        var sent: Int { parts.filter { $0.id != nil }.count }
+    }
+    /// Walks saved by an earlier run of the app that were not finished (home screen: Resume / Discard)
+    @Published var pendingWalks: [SavedWalk] = []
+    private var savedStage = "upload"
+    private var stoppedAt = 0.0
+    /// The venue open when the camera was opened (ContentView); kept with the walk so a resumed walk shares to it
+    var venueID = ""
+    private var walkVenue = ""
+    /// After Stop: the upload stopped (no internet, timeout, server error); the walk is kept for Retry upload.
+    @Published var uploadPaused = false
+    enum WalkError: LocalizedError {
+        case tooShort, saveFailed
+        var errorDescription: String? { self == .tooShort ? "walk too short" : "the walk could not be saved on this iPad" }
+    }
+    nonisolated static let pendingRoot: URL = {
+        var u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PendingWalks")
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        var v = URLResourceValues(); v.isExcludedFromBackup = true
+        try? u.setResourceValues(v)
+        return u
+    }()
+    nonisolated static func walkDir(_ id: String) -> URL { pendingRoot.appendingPathComponent(id) }
+    nonisolated static func meshFile(_ id: String) -> URL { pendingRoot.appendingPathComponent("\(id)-mesh.ply") }
     private var capturing = false
     private var lastKey: (pos: SIMD3<Float>, fwd: SIMD3<Float>, t: Double)?
     private var lastFrame: (fwd: SIMD3<Float>, t: Double)?
@@ -92,7 +153,7 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
     /// The walk in the joined route's space (the server's reply to /routes): quality and the link use this, as the web page does.
     private var routeWalk: [[Float]] = []
     /// 📍 Marks (Reception, Lift, Stairs …) tapped while recording: ARKit world point + the part it was recorded in.
-    struct Mark {
+    struct Mark: Codable {
         let type: String; var name: String; var p: SIMD3<Float>; let part: Int; var auto = false; var keep = true; var seen = 1
         /// a hand pin's name was typed by the recorder (a sign never renames it)
         var typed = false
@@ -146,6 +207,10 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
 
     override init() {
         super.init()
+        // 21 Dec: walks an earlier run stopped but did not finish are offered on the home screen; files of a walk that
+        // was never stopped (no walk.json) or lost a part are cleared
+        pendingWalks = Self.loadPending()
+        if !pendingWalks.isEmpty { Log.shared.add(["ev": "pending_walks", "count": pendingWalks.count]) }
         NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.endEarly("memory_warning") }
         }
@@ -219,6 +284,11 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: recording
 
     func begin() {
+        // 21 Dec: scanning needs LiDAR (RootView already stops other devices before the home screen)
+        guard DeviceSupport.lidar else {
+            message = "Meeneko Scan requires a LiDAR-enabled iPhone or iPad for scanning. Please use a compatible device."
+            return
+        }
         // 7 Dec: a fresh AR world for every walk. The LiDAR mesh (and the plan built from it) otherwise kept growing
         // walk after walk until iOS ended the app. Each walk joins the map by its photos (or at the lift), not by AR.
         if let v = arView, let cfg = v.session.configuration {
@@ -229,7 +299,10 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
         arView?.scene.anchors.filter { $0.name == "crumb" || $0.name == "mark" }.forEach { arView?.scene.removeAnchor($0) }
         endNote = ""; lastMemT = 0
         Log.shared.add(["ev": "walk_begin", "free_mb": Int(Self.freeMB()), "extend": extendToken, "via": viaKind, "floor": startFloor])
-        part = []; partWalk = []; walks = []; walk = []; uploads = []; keyCount = 0; depthShare = []
+        clearParts()
+        walkID = String(UUID().uuidString.prefix(12)).lowercased()
+        joinedDone = false; qualityDone = false; finalWalk = []; savedStage = "upload"; walkVenue = venueID
+        part = []; partWalk = []; walks = []; walk = []; keyCount = 0; depthShare = []
         lastKey = nil; lastFrame = nil; turnDeg = 0; lastYaw = nil; walkLength = 0; lastPos = nil; recent = []
         job = ""; link = ""; quality = ""; routeWalk = []; marks = []; cands = []; markAnchors = [:]
         phase = .turning
@@ -266,6 +339,7 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
             let free = Self.freeMB()
             if free > 0 && free < Self.LOW_MEM_MB { endEarly("memory"); return }
             if ProcessInfo.processInfo.thermalState == .critical { endEarly("heat"); return }
+            resumeUploads()                                    // parts saved while offline go once it is back
         }
         let pos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let fwd = -SIMD3<Float>(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
@@ -326,7 +400,8 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
             (marks.isEmpty ? "" : " · \(marks.filter { !$0.auto }.count) 📍") +
             (marks.contains { $0.auto } ? " · \(marks.filter { $0.auto }.count) 🪧" : "") +
             (hasDepth || !lidar ? "" : " · no LiDAR depth") + (floorOnly ? " · lift the device" : "") +
-            (speed > Self.MAX_TURN_SPEED_DEG ? " · turn slower" : "")
+            (speed > Self.MAX_TURN_SPEED_DEG ? " · turn slower" : "") +
+            (NetworkManager.shared.isConnected ? "" : " · offline: saved here, sends when back online")
         // read during the look-around turn too (30 Nov: the turn ran 40 s while walking; "General Surgery" was missed)
         if autoSigns, hasDepth, !floorOnly, speed <= Self.MAX_TURN_SPEED_DEG {
             signs.maybeRead(frame) { [weak self] s in self?.addSightings(s) }
@@ -392,13 +467,177 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
         let n = walks.count
         Log.shared.add(["ev": "split", "why": why, "part": n, "frames": frames.count, "walk_m": Double(walkLength),
                                 "free_mb": Int(Self.freeMB())])
-        uploads.append(Task.detached {
-            let r = try await Api.postRetry("jobs", ["frames": frames.map { $0.json() }], timeout: 180) { i, why in
-                Log.shared.add(["ev": "upload_retry", "part": n, "try": i, "error": why])
+        // 21 Dec: saved to a file first (kept through a lost connection; the photos leave memory too), then sent from it.
+        // The body is the same {"frames": [...]} as before.
+        let url = Self.pendingRoot.appendingPathComponent(walkID).appendingPathComponent("part-\(n).json")
+        parts.append(PartFile(url: url))
+        let wid = walkID
+        Task.detached(priority: .utility) { [weak self] in
+            var ok = true
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let d = try JSONSerialization.data(withJSONObject: ["frames": frames.map { $0.json() }])
+                try d.write(to: url, options: .atomic)
+            } catch {
+                ok = false
+                Log.shared.add(["ev": "part_save_failed", "part": n, "error": error.localizedDescription])
+            }
+            await self?.partSaved(n - 1, wid: wid, ok: ok)
+        }
+    }
+
+    private func partSaved(_ i: Int, wid: String, ok: Bool) {
+        guard wid == walkID, parts.indices.contains(i) else { return }
+        parts[i].ready = ok; parts[i].writeFailed = !ok
+        if ok { resumeUploads() }
+    }
+
+    /// While recording: send saved parts when online, one at a time. Offline: nothing (checked again every 2 s).
+    private func resumeUploads() {
+        guard !uploading, phase == .turning || phase == .recording, NetworkManager.shared.isConnected,
+              parts.contains(where: { $0.ready && $0.id == nil }),
+              ProcessInfo.processInfo.systemUptime - lastUploadFail > 20 else { return }
+        startUploads()
+    }
+
+    /// The one uploader (a second call while it runs gets the same task: no part is sent twice at once).
+    @discardableResult
+    private func startUploads() -> Task<Void, Error> {
+        if uploading, let u = uploader { return u }
+        uploading = true
+        uploaderGen += 1
+        let gen = uploaderGen, wid = walkID
+        let t = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.uploaderGen == gen { self.uploading = false } }
+            do { try await self.uploadLoop(wid) } catch {
+                self.lastUploadFail = ProcessInfo.processInfo.systemUptime
+                Log.shared.add(["ev": "upload_paused", "error": error.localizedDescription])
+                throw error
+            }
+        }
+        uploader = t
+        return t
+    }
+
+    /// Sends saved parts in order until one is not saved yet, the network is gone, or a send fails (thrown).
+    private func uploadLoop(_ wid: String) async throws {
+        while wid == walkID, let i = parts.firstIndex(where: { $0.id == nil }), parts[i].ready {
+            guard NetworkManager.shared.isConnected else { return }
+            let url = parts[i].url, n = i + 1, key = "\(wid)-part-\(n)-\(parts[i].round)"
+            let r = try await Api.postFileRetry("jobs", file: url, timeout: 180, key: key) { t, why in
+                Log.shared.add(["ev": "upload_retry", "part": n, "try": t, "error": why])
             }
             guard let id = r["id"] as? String else { throw Api.Failure(message: "no job id") }
-            return id
-        })
+            guard wid == walkID, parts.indices.contains(i) else { return }
+            parts[i].id = id
+            persist()
+            Log.shared.add(["ev": "part_sent", "part": n])
+        }
+    }
+
+    /// After Stop: every part saved and sent, or an error (offline, timeout, server) that pauses the walk.
+    private func ensureUploaded() async throws {
+        while parts.contains(where: { !$0.ready && !$0.writeFailed }) { try await Task.sleep(nanoseconds: 100_000_000) }
+        if parts.contains(where: \.writeFailed) { throw WalkError.saveFailed }
+        if uploading, let u = uploader { _ = try? await u.value }
+        guard parts.contains(where: { $0.id == nil }) else { return }
+        guard NetworkManager.shared.isConnected else { throw URLError(.notConnectedToInternet) }
+        try await startUploads().value
+        if parts.contains(where: { $0.id == nil }) { throw URLError(.notConnectedToInternet) }   // lost on the way
+    }
+
+    /// Stops the uploader and deletes this walk's saved parts.
+    private func clearParts() {
+        uploader?.cancel(); uploader = nil; uploading = false; uploaderGen += 1
+        if !walkID.isEmpty { try? FileManager.default.removeItem(at: Self.walkDir(walkID)) }
+        if let t = meshTask {                                // a mesh not sent yet goes with the walk
+            meshTask = nil
+            Task.detached { if let m = await t.value { try? FileManager.default.removeItem(at: m.url) } }
+        }
+        parts = []; uploadPaused = false
+    }
+
+    /// Saves what the stopped walk needs to finish later (walk.json). Only after Stop and until it is shared.
+    private func persist() {
+        guard !walkID.isEmpty, !finalWalk.isEmpty, [.finishing, .share, .sharing].contains(phase) else { return }
+        let s = SavedWalk(walkID: walkID, stage: savedStage, savedAt: stoppedAt,
+                          parts: parts.map { .init(id: $0.id, built: $0.built, round: $0.round) },
+                          walks: walks, finalWalk: finalWalk, routeWalk: routeWalk, walkLength: walkLength, keyCount: keyCount,
+                          marks: marks, joinedDone: joinedDone, qualityDone: qualityDone, job: job, quality: quality,
+                          extendToken: extendToken, viaKind: viaKind, viaFrom: viaFrom, startFloor: startFloor, mapName: mapName,
+                          venue: walkVenue, endNote: endNote)
+        do {
+            try FileManager.default.createDirectory(at: Self.walkDir(walkID), withIntermediateDirectories: true)
+            try JSONEncoder().encode(s).write(to: Self.walkDir(walkID).appendingPathComponent("walk.json"), options: .atomic)
+        } catch {
+            Log.shared.add(["ev": "walk_save_failed", "error": error.localizedDescription])
+        }
+    }
+
+    /// Saved walks from an earlier run that can still be finished: every part not on the server yet has its file.
+    private static func loadPending() -> [SavedWalk] {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: pendingRoot, withIntermediateDirectories: true)
+        let items = (try? fm.contentsOfDirectory(at: pendingRoot, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        var keep: [SavedWalk] = []
+        for u in items where (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+            if let d = try? Data(contentsOf: u.appendingPathComponent("walk.json")),
+               let s = try? JSONDecoder().decode(SavedWalk.self, from: d), s.walkID == u.lastPathComponent, !s.parts.isEmpty,
+               s.stage == "share" || s.parts.indices.allSatisfy({ s.parts[$0].id != nil
+                   || fm.fileExists(atPath: u.appendingPathComponent("part-\($0 + 1).json").path) }) {
+                keep.append(s)
+            } else {
+                try? fm.removeItem(at: u)
+            }
+        }
+        let meshes = Set(keep.map { meshFile($0.walkID).lastPathComponent })
+        for u in items where (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory != true && !meshes.contains(u.lastPathComponent) {
+            try? fm.removeItem(at: u)
+        }
+        return keep.sorted { $0.savedAt > $1.savedAt }
+    }
+
+    /// Home screen Resume: the saved walk becomes the current one and carries on where it stopped (nothing is scanned again).
+    func resumePending(_ s: SavedWalk) {
+        reset()
+        pendingWalks.removeAll { $0.walkID == s.walkID }
+        walkID = s.walkID
+        let dir = Self.walkDir(s.walkID)
+        parts = s.parts.enumerated().map { i, p in
+            PartFile(url: dir.appendingPathComponent("part-\(i + 1).json"), ready: true, id: p.id, built: p.built, round: p.round)
+        }
+        walks = s.walks; finalWalk = s.finalWalk; routeWalk = s.routeWalk; walkLength = s.walkLength; keyCount = s.keyCount
+        walk = s.finalWalk.compactMap { $0.count == 3 ? SIMD3<Float>($0[0], $0[1], $0[2]) : nil }
+        part = []; partWalk = []
+        marks = s.marks
+        joinedDone = s.joinedDone; qualityDone = s.qualityDone; job = s.job; quality = s.quality
+        extendToken = s.extendToken; viaKind = s.viaKind; viaFrom = s.viaFrom; startFloor = s.startFloor; mapName = s.mapName
+        walkVenue = s.venue; endNote = s.endNote; stoppedAt = s.savedAt; savedStage = s.stage
+        let mesh = Self.meshFile(s.walkID)
+        if FileManager.default.fileExists(atPath: mesh.path) {
+            let bytes = ((try? FileManager.default.attributesOfItem(atPath: mesh.path))?[.size] as? Int) ?? 0
+            meshTask = Task { MeshExport.Result(url: mesh, vertices: 0, faces: 0, bytes: bytes, ms: 0) }
+        }
+        Log.shared.add(["ev": "walk_resumed", "stage": s.stage, "parts": s.parts.count, "sent": s.sent])
+        if s.stage == "share" {
+            phase = .share
+            message = "Map ready. Share it as an AR Navigation Guide."
+            sendMesh(to: job)
+        } else {
+            phase = .finishing
+            uploadPaused = true
+            message = "Upload paused. The walk is saved on this iPad: tap Retry upload."
+            retryFinish()
+        }
+    }
+
+    /// Home screen Discard: the saved walk and its files are deleted.
+    func discardPending(_ s: SavedWalk) {
+        pendingWalks.removeAll { $0.walkID == s.walkID }
+        try? FileManager.default.removeItem(at: Self.walkDir(s.walkID))
+        try? FileManager.default.removeItem(at: Self.meshFile(s.walkID))
+        Log.shared.add(["ev": "walk_discarded", "stage": s.stage, "parts": s.parts.count])
     }
 
     func stop() {
@@ -406,40 +645,71 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
         closePart(why: "end")
         phase = .finishing
         message = "Building the walk on the server…"
-        let walkAll = walk.map { [$0.x, $0.y, $0.z] }
+        finalWalk = walk.map { [$0.x, $0.y, $0.z] }
+        stoppedAt = Date().timeIntervalSince1970
+        persist()                                            // 21 Dec: the walk can be finished after a relaunch
         let m = walkLength
         let share = depthShare.isEmpty ? 0 : depthShare.reduce(0, +) / Float(depthShare.count)
         Log.shared.add(["ev": "upload", "parts": walks.count, "frames": keyCount, "walk_m": Double(m), "lidar_share": Double(share)])
         // 7 Dec (owner): the 3D LiDAR mesh goes to the scan bucket too. Written now (before the next walk resets the
         // AR world), off the main thread, straight to a file.
         let anchors = arView?.session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+        let wid = walkID
         meshTask = anchors.isEmpty ? nil : Task.detached(priority: .utility) {
-            do { return try MeshExport.write(anchors) } catch {
+            do {
+                // 21 Dec: kept with the walk (not in tmp) so it is still sent after a relaunch
+                guard let m = try MeshExport.write(anchors) else { return nil }
+                let dst = Recorder.meshFile(wid)
+                try? FileManager.default.removeItem(at: dst)
+                guard (try? FileManager.default.moveItem(at: m.url, to: dst)) != nil else { return m }
+                return MeshExport.Result(url: dst, vertices: m.vertices, faces: m.faces, bytes: m.bytes, ms: m.ms)
+            } catch {
                 Log.shared.add(["ev": "mesh_export_failed", "error": error.localizedDescription]); return nil
             }
         }
+        runFinish()
+    }
+
+    /// Retry upload (button, or Retry in the alert): carries on where the upload stopped; nothing is scanned again.
+    func retryFinish() {
+        guard phase == .finishing, uploadPaused else { return }
+        guard NetworkManager.shared.requireConnection(retry: { [weak self] in self?.retryFinish() }) else { return }
+        uploadPaused = false
+        message = "Sending the walk to the server…"
+        Log.shared.add(["ev": "upload_retry_walk", "parts": parts.count, "sent": parts.filter { $0.id != nil }.count])
+        runFinish()
+    }
+
+    private func runFinish() {
         // 7 Dec: if the iPad is locked or the app is left anyway, ask iOS for time to finish building (up to ~30 s)
         let bg = UIApplication.shared.beginBackgroundTask(withName: "finish-walk")
         Task {
-            await finish(walkAll: walkAll)
+            await finish()
             UIApplication.shared.endBackgroundTask(bg)
         }
     }
 
-    private func finish(walkAll: [[Float]]) async {
+    private func finish() async {
+        let walkAll = finalWalk
         do {
-            guard !uploads.isEmpty, walkAll.count >= 2 else { throw Api.Failure(message: "walk too short") }
-            var ids: [String] = []
-            for u in uploads { ids.append(try await u.value) }
-            for (i, id) in ids.enumerated() {
+            guard !parts.isEmpty, walkAll.count >= 2 else { throw WalkError.tooShort }
+            message = "Sending the walk to the server…"
+            try await ensureUploaded()
+            let ids = parts.compactMap(\.id)
+            for i in parts.indices where !parts[i].built {
+                guard let id = parts[i].id else { continue }
                 message = "Building part \(i + 1) of \(ids.count)…"
-                var retried = 0
+                var retried = 0, misses = 0
                 while true {
-                    guard let s = try? await Api.get("jobs/\(id)") else {            // a dropped poll: ask again
+                    let s: [String: Any]
+                    do { s = try await Api.get("jobs/\(id)"); misses = 0 } catch {
+                        // a dropped poll: ask again; offline, or no answer many times in a row: pause (the walk is kept)
+                        misses += 1
+                        if !NetworkManager.shared.isConnected || misses >= 8 { throw error }
                         try await Task.sleep(nanoseconds: 2_000_000_000); continue
                     }
                     let st = s["state"] as? String ?? ""
-                    if st == "done" { break }
+                    if st == "done" { parts[i].built = true; persist(); break }
                     // 15 Dec: a part the shared GPU could not take in time: the server keeps its photos, so ask it to
                     // build the part again (nothing is sent again). Up to 3 times, then the walk stops as before.
                     if st == "failed", s["retry"] as? Bool == true, retried < 3 {
@@ -450,7 +720,11 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
                         try await Task.sleep(nanoseconds: 2_000_000_000)
                         continue
                     }
-                    if st == "failed" { throw Api.Failure(message: "part \(i + 1): \(s["error"] as? String ?? "failed")") }
+                    if st == "failed" {
+                        // 21 Dec: Retry upload sends this part again from its saved file (a new job, new key)
+                        parts[i].id = nil; parts[i].round += 1
+                        throw Api.Failure(message: "part \(i + 1): \(s["error"] as? String ?? "failed")", code: 500)
+                    }
                     // a photo-only part waits for the GPU: show its real place in the queue
                     if st == "queued", let q = s["queue"] as? [String: Any], let pos = q["position"] as? Int, pos > 0 {
                         let eta = (q["eta_s"] as? Double).map { $0 >= 60 ? " · about \(Int(($0 / 60).rounded())) min" : " · under a minute" } ?? ""
@@ -462,43 +736,64 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
                 }
             }
             message = "Map ready"
-            Log.shared.add(["ev": "map_ready", "parts": ids.count])
-            if ids.count > 1 {
-                // every pin's point, and the sign point of a pin a sign named, in the order sent
-                var mk: [[String: Any]] = []
-                for m in marks {
-                    let part = min(m.part, ids.count - 1)
-                    mk.append(["part": part, "p": [m.p.x, m.p.y, m.p.z]])
-                    if let q = m.signP { mk.append(["part": part, "p": [q.x, q.y, q.z]]) }
-                }
-                let r = try await Api.postRetry("routes", ["parts": ids, "walks": walks, "feat": "aliked", "marks": mk], tries: 3)
-                if let back = r["marks"] as? [[Double]], back.count == mk.count {
-                    var k = 0
-                    for i in marks.indices {
-                        marks[i].routeP = back[k].map { Float($0) }; k += 1
-                        if marks[i].signP != nil { marks[i].routeSignP = back[k].map { Float($0) }; k += 1 }
+            if !joinedDone {
+                Log.shared.add(["ev": "map_ready", "parts": ids.count])
+                if ids.count > 1 {
+                    // every pin's point, and the sign point of a pin a sign named, in the order sent
+                    var mk: [[String: Any]] = []
+                    for m in marks {
+                        let part = min(m.part, ids.count - 1)
+                        mk.append(["part": part, "p": [m.p.x, m.p.y, m.p.z]])
+                        if let q = m.signP { mk.append(["part": part, "p": [q.x, q.y, q.z]]) }
                     }
+                    let r = try await Api.postRetry("routes", ["parts": ids, "walks": walks, "feat": "aliked", "marks": mk], tries: 3,
+                                                    key: "\(walkID)-route-\(parts.map { String($0.round) }.joined())")
+                    if let back = r["marks"] as? [[Double]], back.count == mk.count {
+                        var k = 0
+                        for i in marks.indices {
+                            marks[i].routeP = back[k].map { Float($0) }; k += 1
+                            if marks[i].signP != nil { marks[i].routeSignP = back[k].map { Float($0) }; k += 1 }
+                        }
+                    }
+                    job = r["id"] as? String ?? ""
+                    if let w = r["walk"] as? [[Double]], w.count >= 2 { routeWalk = w.map { $0.map { Float($0) } } }
+                    Log.shared.add(["ev": "joined", "route": job, "joins": r["joins"] ?? []])
+                } else {
+                    job = ids[0]
                 }
-                job = r["id"] as? String ?? ""
-                if let w = r["walk"] as? [[Double]], w.count >= 2 { routeWalk = w.map { $0.map { Float($0) } } }
-                Log.shared.add(["ev": "joined", "route": job, "joins": r["joins"] ?? []])
-            } else {
-                job = ids[0]
+                joinedDone = true
+                persist()
             }
             if routeWalk.count < 2 { routeWalk = walkAll }
             sendMesh(to: job)
-            let q = try await Api.post("jobs/\(job)/quality", ["walk": routeWalk])
-            let ok = q["ok"] as? Bool ?? false
-            let cov = q["covered_pct"] as? Double ?? 0
-            quality = ok ? "✓ Good walk · \(Int(walkLength)) m" : "⚠︎ Weak stretches · \(Int(cov)) % covered · \(Int(walkLength)) m"
-            Log.shared.add(["ev": "quality", "ok": ok, "covered_pct": cov, "weak": q["weak"] ?? [], "start_ok": q["start_ok"] ?? false])
+            if !qualityDone {
+                let q = try await Api.post("jobs/\(job)/quality", ["walk": routeWalk])
+                let ok = q["ok"] as? Bool ?? false
+                let cov = q["covered_pct"] as? Double ?? 0
+                quality = ok ? "✓ Good walk · \(Int(walkLength)) m" : "⚠︎ Weak stretches · \(Int(cov)) % covered · \(Int(walkLength)) m"
+                Log.shared.add(["ev": "quality", "ok": ok, "covered_pct": cov, "weak": q["weak"] ?? [], "start_ok": q["start_ok"] ?? false])
+                qualityDone = true
+            }
+            // the server has every part: the saved photo files are no longer needed (walk.json stays until shared)
+            for p in parts { try? FileManager.default.removeItem(at: p.url) }
+            savedStage = "share"
+            uploadPaused = false
             phase = .share
+            persist()
             message = "Map ready. Share it as an AR Navigation Guide."
             watchFarDetail(ids)
-        } catch {
+        } catch let e as WalkError {
             phase = .failed
-            message = "Could not build the walk: \(error.localizedDescription)"
-            Log.shared.add(["ev": "failed", "error": error.localizedDescription])
+            message = "Could not build the walk: \(e.localizedDescription)"
+            Log.shared.add(["ev": "failed", "error": e.localizedDescription])
+        } catch {
+            // 21 Dec: no internet, a timeout or a server error: the walk stays (saved parts + what the server already
+            // has); Retry upload carries on from here
+            uploadPaused = true
+            message = "Upload paused. The walk is saved on this iPad: tap Retry upload."
+            Log.shared.add(["ev": "upload_paused_walk", "error": error.localizedDescription,
+                            "sent": parts.filter { $0.id != nil }.count, "parts": parts.count])
+            NetworkManager.shared.report(error) { [weak self] in self?.retryFinish() }
         }
         Log.shared.flush()
     }
@@ -541,6 +836,7 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
             defer { try? FileManager.default.removeItem(at: m.url) }
             Log.shared.add(["ev": "mesh_export", "walk": job, "vertices": m.vertices, "faces": m.faces, "mb": Double(m.bytes) / 1e6, "ms": m.ms])
             for i in 1...3 {
+                await NetworkManager.shared.waitForConnection()     // 21 Dec: offline, the mesh file waits
                 do {
                     _ = try await Api.upload("jobs/\(job)/mesh", file: m.url)
                     Log.shared.add(["ev": "mesh_upload", "walk": job, "ok": true, "try": i]); return
@@ -555,7 +851,13 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
     func share(from: String, place: String, isPublic: Bool, venue: String = "") {
         let walkAll = routeWalk.count >= 2 ? routeWalk : walk.map { [$0.x, $0.y, $0.z] }
         guard phase == .share, let e = walkAll.last, e.count == 3 else { return }
+        let toVenue = walkVenue.isEmpty ? venue : walkVenue   // a resumed walk shares to the venue it was recorded in
+        persist()                                             // the sign / pin choices made on this screen
         let end = SIMD3<Float>(e[0], e[1], e[2])
+        // 21 Dec: the link needs the server; offline, nothing changes and Retry shares again
+        guard NetworkManager.shared.requireConnection(retry: { [weak self] in
+            self?.share(from: from, place: place, isPublic: isPublic, venue: venue)
+        }) else { return }
         phase = .sharing
         var body: [String: Any] = ["from": from, "to": "", "teaser": "\(from.isEmpty ? "A friend" : from) recorded the way. Follow the blue arrows.",
                                    "days": 30, "kind": "guide", "start_frame": 0, "title": "You've arrived",
@@ -565,7 +867,7 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
         if !ext.isEmpty { body["extend"] = ext } else if !mapName.trimmingCharacters(in: .whitespaces).isEmpty { body["map_name"] = mapName }
         if isPublic && !place.isEmpty { body["public"] = true; body["place"] = place }
         body["floor"] = startFloor
-        if !venue.isEmpty { body["venue"] = venue }                   // 1 Dec: the venue this walk belongs to
+        if !toVenue.isEmpty { body["venue"] = toVenue }                   // 1 Dec: the venue this walk belongs to
         body["src"] = "walkrec"                                        // listed in the iPad's map picker (/api/maps)
         let via = viaKind
         if !ext.isEmpty && !via.isEmpty { body["via"] = ["kind": via, "floor": startFloor, "from_floor": viaFrom] }
@@ -583,12 +885,17 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
                             "undone": named.filter { !$0.useSign }.map { "\($0.name) -> \($0.signName!)" },
                             "on_sign": named.filter(\.onSign).count])
         }
+        let wid = walkID
         Task {
             do {
-                let r = try await Api.post("jobs/\(job)/gifts", body)
+                // the same key on a retry: a share whose answer was lost is not made twice (server permitting)
+                let r = try await Api.post("jobs/\(job)/gifts", body, key: "\(walkID)-share")
                 let token = r["token"] as? String ?? ""
+                // link and QR only from a confirmed answer that carries the link
+                guard !token.isEmpty else { throw Api.Failure(message: "the server did not return a link", code: 502) }
                 link = Api.linkBase + token
                 phase = .done
+                try? FileManager.default.removeItem(at: Self.walkDir(wid))      // shared: nothing left to finish
                 message = "Shared. The link opens the visitor app: pick a destination, then follow the route."
                 var name = from.isEmpty ? "Walk" : from
                 if let last = kept.last?.element.outName, !last.isEmpty { name += " → \(last)" }
@@ -618,7 +925,11 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
                 Log.shared.add(["ev": "shared", "token": token, "kind": "guide", "walk_pts": walkAll.count, "marks": kept.count])
             } catch {
                 phase = .share
-                message = "Share failed: \(error.localizedDescription)"
+                message = "Not shared yet. Nothing is lost: tap Share again or Retry."
+                Log.shared.add(["ev": "share_failed", "error": error.localizedDescription])
+                NetworkManager.shared.report(error) { [weak self] in
+                    self?.share(from: from, place: place, isPublic: isPublic, venue: venue)
+                }
             }
             Log.shared.flush()
         }
@@ -675,6 +986,7 @@ final class Recorder: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func reset() {
+        clearParts()                                         // Discard / New walk: the saved parts go too
         phase = .ready
         message = "Stand at the start, phone upright, then tap Start."
         info = ""; quality = ""; link = ""; mapResult = ""; mapCheck = ""; marks = []; cands = []; markAnchors = [:]; endNote = ""
@@ -896,8 +1208,12 @@ extension Recorder {
         sketch = MapSketch(m)
     }
 
-    func loadMaps() async {
-        guard let r = try? await Api.get("maps"), let list = r["maps"] as? [[String: Any]] else { return }
+    func loadMaps() async { try? await fetchMaps() }
+
+    /// 21 Dec: the map list, with its error (for the No Internet / server alert and Retry).
+    func fetchMaps() async throws {
+        let r = try await Api.get("maps")
+        guard let list = r["maps"] as? [[String: Any]] else { return }
         serverMaps = list.compactMap { m in
             guard let t = m["token"] as? String else { return nil }
             return ServerMap(token: t, name: m["name"] as? String ?? "Map", walks: m["walks"] as? Int ?? 1, pins: m["pins"] as? Int ?? 0,

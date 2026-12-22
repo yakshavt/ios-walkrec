@@ -18,6 +18,12 @@ struct ARContainer: UIViewRepresentable {
 struct ContentView: View {
     @StateObject private var rec = Recorder()
     @StateObject private var venues = VenueStore()
+    @EnvironmentObject private var auth: AuthStore         // 21 Dec: Sign in with Apple (RootView)
+    @State private var confirmSignOut = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var cameraDenied = false               // 21 Dec: camera permission before scanning (CameraPermission)
+    @State private var cameraRestricted = false
+    @State private var awaitingSettings = false           // sent to Settings: recheck the camera on return
     @State private var from = UserDefaults.standard.string(forKey: "from") ?? ""
     @State private var place = ""
     @State private var isPublic = false
@@ -45,6 +51,7 @@ struct ContentView: View {
     @State private var deletingVenue: Venue? = nil      // 1 Dec: asks before a venue / map is deleted
     @State private var deletingMap: ServerMap? = nil
     @State private var editingPins: ServerMap? = nil    // 7 Dec: hotspots on a saved map (HotspotEditor)
+    @State private var discardingWalk: Recorder.SavedWalk? = nil   // 21 Dec: asks before a saved walk is deleted
 
     /// 1 Dec (owner): the app opens on the venue list, not the camera. Venue -> its maps, floor and scan settings ->
     /// the camera only when scanning.
@@ -86,6 +93,7 @@ struct ContentView: View {
     @ViewBuilder private var home: some View {
         NavigationStack {
             List {
+                if !rec.pendingWalks.isEmpty { pendingSection }
                 Section {
                     Button { creating = Venue() } label: {
                         Label("Create new venue", systemImage: "plus.circle.fill").font(.headline)
@@ -99,7 +107,7 @@ struct ContentView: View {
                         // the map lines below have their own buttons (a button inside the row's button would open the venue)
                         VStack(alignment: .leading, spacing: 6) {
                             Button {
-                                Task { await venues.open(v.id); openVenue() }
+                                openVenue(v.id)
                             } label: { venueCard(v) }
                             .buttonStyle(.plain)
                             mapLinks(v)
@@ -120,10 +128,52 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Meeneko Scan")
-            .refreshable { await venues.load(); await rec.loadMaps() }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        if !auth.name.isEmpty { Text("Signed in as \(auth.name)") }
+                        Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmSignOut = true }
+                    } label: { Image(systemName: "person.crop.circle") }
+                }
+            }
+            .confirmationDialog("Sign out of Meeneko Scan?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+                Button("Sign out", role: .destructive) { auth.signOut() }
+            } message: { Text("Your venues and maps stay on the server. Sign in again with Apple to continue.") }
+            .refreshable { await loadAll() }
             .modifier(DeleteAsk(venue: $deletingVenue, map: $deletingMap, venues: venues, rec: rec))
             .sheet(item: $qrMap) { m in MapQRSheet(map: m) }
-            .task { await venues.load(); await rec.loadMaps() }
+            .task { await loadAll() }
+            .confirmationDialog("Discard this walk? It is not added to the map.",
+                                isPresented: Binding(get: { discardingWalk != nil }, set: { if !$0 { discardingWalk = nil } }),
+                                titleVisibility: .visible, presenting: discardingWalk) { w in
+                Button("Discard walk", role: .destructive) { rec.discardPending(w) }
+                Button("Keep it", role: .cancel) {}
+            }
+        }
+    }
+
+    /// 21 Dec: walks stopped in an earlier run of the app but not uploaded / shared yet. Resume carries on where it stopped.
+    @ViewBuilder private var pendingSection: some View {
+        Section("Walks not finished") {
+            ForEach(rec.pendingWalks) { w in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(Int(w.walkLength)) m walk · \(Self.day(w.savedAt))").font(.headline)
+                    if let v = venues.list.first(where: { $0.id == w.venue }) {
+                        Text(v.name).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(w.stage == "share" ? "Map ready on the server, not shared yet."
+                         : "Saved on this iPad. Upload not finished: \(w.sent) of \(w.parts.count) parts sent.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button(w.stage == "share" ? "Resume sharing" : "Resume upload") {
+                            rec.resumePending(w)
+                            screen = .scan
+                        }.buttonStyle(.borderedProminent)
+                        Button("Discard", role: .destructive) { discardingWalk = w }.buttonStyle(.bordered)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
         }
     }
 
@@ -181,6 +231,38 @@ struct ContentView: View {
                 }
             }
             .padding(.leading, 52)
+        }
+    }
+
+    /// 21 Dec: venues and their maps from the server. Offline / failed: the alert (Retry loads again); what is on
+    /// screen stays.
+    private func loadAll() async {
+        guard NetworkManager.shared.requireConnection(retry: { Task { await loadAll() } }) else { return }
+        do {
+            try await venues.fetch()
+            try await rec.fetchMaps()
+        } catch {
+            NetworkManager.shared.report(error) { Task { await loadAll() } }
+        }
+    }
+
+    /// A venue tapped on the home screen: its details from the server, then the venue screen.
+    private func openVenue(_ id: String) {
+        guard NetworkManager.shared.requireConnection(retry: { openVenue(id) }) else { return }
+        Task {
+            do { try await venues.fetchVenue(id); openVenue() } catch {
+                NetworkManager.shared.report(error) { openVenue(id) }
+            }
+        }
+    }
+
+    private func reloadVenue() async {
+        guard NetworkManager.shared.requireConnection(retry: { Task { await reloadVenue() } }) else { return }
+        do {
+            try await rec.fetchMaps()
+            if let id = venues.current?.id { try await venues.fetchVenue(id) }
+        } catch {
+            NetworkManager.shared.report(error) { Task { await reloadVenue() } }
         }
     }
 
@@ -281,8 +363,7 @@ struct ContentView: View {
                 Section {
                     big(rec.extendToken.isEmpty ? "📷 Open camera · new map" : "📷 Open camera · extend map", tint: .green) {
                         UserDefaults.standard.set(from, forKey: "from")
-                        rec.reset()
-                        screen = .scan
+                        Task { await openScan() }
                     }
                 }
             }
@@ -291,7 +372,24 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button { screen = .home } label: { Label("Venues", systemImage: "chevron.left") } }
             }
-            .refreshable { await rec.loadMaps(); if let id = venues.current?.id { await venues.open(id) } }
+            .refreshable { await reloadVenue() }
+            .alert("Camera Access Needed", isPresented: $cameraDenied) {
+                Button("Open Settings") { awaitingSettings = true; CameraPermission.openSettings() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Meeneko Scan requires camera access to scan your surroundings and create AR navigation experiences. Turn on Camera for Meeneko Scan in Settings.")
+            }
+            .alert("Camera Restricted", isPresented: $cameraRestricted) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("Camera access is restricted on this device (Screen Time or device management), so scanning cannot start. Ask the person who manages this device to allow the camera.")
+            }
+            .onChange(of: scenePhase) { _, phase in
+                // back from Settings: camera now allowed -> straight to scanning; still off -> stay here
+                guard phase == .active, awaitingSettings else { return }
+                awaitingSettings = false
+                if CameraPermission.granted { Task { await openScan() } }
+            }
             .modifier(DeleteAsk(venue: $deletingVenue, map: $deletingMap, venues: venues, rec: rec) {
                 if venues.current == nil { screen = .home }     // the open venue was deleted
             })
@@ -329,6 +427,20 @@ struct ContentView: View {
     }
 
     // MARK: scan (camera)
+
+    /// Open camera: camera permission first (the iOS popup only the first time), then the scan screen.
+    private func openScan() async {
+        let outcome = await CameraPermission.request()
+        Log.shared.add(["ev": "camera_permission", "outcome": "\(outcome)"])
+        switch outcome {
+        case .granted:
+            rec.reset()
+            rec.venueID = venues.current?.id ?? ""
+            screen = .scan
+        case .denied: cameraDenied = true
+        case .restricted: cameraRestricted = true
+        }
+    }
 
     @ViewBuilder private var scanScreen: some View {
         ZStack {
@@ -393,7 +505,20 @@ struct ContentView: View {
                     big("Stop here (destination)", tint: .red) { rec.stop() }
                 }
             case .finishing, .sharing:
-                ProgressView().padding()
+                // 21 Dec: upload stopped after Stop (no internet / timeout / server): the walk is kept on the iPad
+                if rec.uploadPaused {
+                    HStack {
+                        big("Retry upload", tint: .green) { rec.retryFinish() }
+                        Button("Discard", role: .destructive) { confirmDiscard = true }
+                            .buttonStyle(.bordered)
+                            .confirmationDialog("Discard this walk? It is not added to the map.", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                                Button("Discard walk", role: .destructive) { rec.reset() }
+                                Button("Keep it", role: .cancel) {}
+                            }
+                    }
+                } else {
+                    ProgressView().padding()
+                }
             case .share:
                 if rec.marks.contains(where: { $0.signName != nil }) {
                     VStack(alignment: .leading, spacing: 4) {

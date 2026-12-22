@@ -4,7 +4,8 @@ import SwiftUI
 
 @main
 struct WalkRecorderApp: App {
+    init() { _ = NetworkManager.shared }    // 21 Dec: connectivity monitor running from launch
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup { RootView() }       // 21 Dec: Apple login → LiDAR check → ContentView
     }
 }
